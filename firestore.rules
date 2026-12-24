@@ -1,0 +1,132 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    // عضو مفعّل = مسجل دخول وعنده بروفايل. أي حساب اتعمل ومفيش له بروفايل
+    // (يعني حد عمل حساب ومعدّاش كود الدعوة) ميقدرش يقرا ولا يكتب حاجة.
+    function member() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(uid()));
+    }
+
+    function isMemberOf(chatId) {
+      return member() &&
+        uid() in get(/databases/$(database)/documents/chats/$(chatId)).data.members;
+    }
+
+    // اللايك: يزود نفسه هو بس أو يشيل نفسه هو بس. مينفعش يزود أو يشيل حد تاني.
+    function onlyOwnLike() {
+      let before = resource.data.likes;
+      let after = request.resource.data.likes;
+      return (after.size() == before.size() + 1
+              && !(uid() in before)
+              && after.hasAll(before)
+              && after.hasAll([uid()]))
+          || (before.size() == after.size() + 1
+              && (uid() in before)
+              && !(uid() in after)
+              && before.hasAll(after));
+    }
+
+    match /users/{userId} {
+      allow read: if member();
+      // التسجيل مقفول إلا لو فيه كود دعوة موجود في /invites. الكود بيتشال من
+      // الكونسول فيقفل التسجيل فورًا.
+      allow create: if signedIn() && uid() == userId
+        && request.resource.data.inviteCode is string
+        && request.resource.data.inviteCode.matches('^[A-Za-z0-9_-]{3,40}$')
+        && exists(/databases/$(database)/documents/invites/$(request.resource.data.inviteCode));
+      allow update: if signedIn() && uid() == userId;
+      allow delete: if false;
+    }
+
+    // أكواد الدعوة: محدش يقراها ولا يكتبها من التطبيق خالص. القواعد بتتحقق
+    // من وجود الكود وقت إنشاء البروفايل بس، فاللي مش عارف الكود ميقدرش يعرف
+    // حتى إذا كان موجود.
+    match /invites/{code} {
+      allow read, write: if false;
+    }
+
+    match /usernames/{name} {
+      allow read: if member();
+      allow create: if signedIn() && request.resource.data.uid == uid();
+      allow update, delete: if false;
+    }
+
+    match /posts/{postId} {
+      allow read: if member();
+      allow create: if member() && request.resource.data.author == uid();
+      allow update: if member() && (
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']) && onlyOwnLike())
+        ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['commentCount'])
+          && request.resource.data.commentCount == resource.data.commentCount + 1)
+      );
+      allow delete: if member() && resource.data.author == uid();
+
+      match /comments/{commentId} {
+        allow read: if member();
+        allow create: if member() && request.resource.data.author == uid();
+        allow update: if false;
+        allow delete: if member() && resource.data.author == uid();
+      }
+    }
+
+    match /chats/{chatId} {
+      // الشات العام مقروء لأي عضو عشان يظهر في قايمة "شاتات عامة" وينضم له.
+      allow read: if member() &&
+        (uid() in resource.data.members || resource.data.type == 'public');
+      allow create: if member() && uid() in request.resource.data.members;
+      allow update: if member() && (
+        uid() in resource.data.members
+        ||
+        (resource.data.type == 'public'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members']))
+      );
+      allow delete: if false;
+
+      match /messages/{msgId} {
+        allow read: if isMemberOf(chatId);
+        allow create: if isMemberOf(chatId) && request.resource.data.sender == uid();
+        allow update, delete: if false;
+      }
+
+      // الرسايل الصوتية جوه الشات نفسه، فبتاخد نفس شرط العضوية.
+      match /voice/{voiceId} {
+        allow read: if isMemberOf(chatId);
+        allow create: if isMemberOf(chatId) && request.resource.data.owner == uid();
+        allow update, delete: if false;
+      }
+    }
+
+    match /polls/{pollId} {
+      allow read: if member();
+      allow create: if member() && request.resource.data.author == uid();
+      // التصويت لازم يكتب صوته هو في نفس العملية اللي بيزود فيها العدّاد،
+      // عشان محدش يقدر يزوّد الأرقام من غير ما يسجل صوت.
+      allow update: if member()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['counts', 'voters'])
+        && !exists(/databases/$(database)/documents/polls/$(pollId)/votes/$(uid()))
+        && getAfter(/databases/$(database)/documents/polls/$(pollId)/votes/$(uid())).data.option is int;
+      allow delete: if false;
+
+      match /votes/{voteUid} {
+        allow read: if member();
+        allow create: if member() && uid() == voteUid;
+        allow update, delete: if false;
+      }
+    }
+
+    match /scores/{userId} {
+      allow read: if member();
+      allow write: if member() && uid() == userId;
+    }
+  }
+}
